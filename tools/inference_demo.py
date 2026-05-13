@@ -87,7 +87,96 @@ CROWDPOSE_KEYPOINT_INDEXES = {
     13: 'neck'
 }
 
+skeleton = [
+    (12, 13),   # head to neck
+    (13, 0),    # neck to left shoulder
+    (13, 1),    # neck to right shoulder
 
+    (0, 2),     # left shoulder to left elbow
+    (2, 4),     # left elbow to left wrist
+
+    (1, 3),     # right shoulder to right elbow
+    (3, 5),     # right elbow to right wrist
+
+    (0, 6),     # left shoulder to left hip
+    (1, 7),     # right shoulder to right hip
+    (6, 7),     # left hip to right hip
+
+    (6, 8),     # left hip to left knee
+    (8, 10),    # left knee to left ankle
+
+    (7, 9),     # right hip to right knee
+    (9, 11)     # right knee to right ankle
+]
+
+previous_centers = {}
+previous_sizes = {}
+
+def get_person_size(coords):
+    # use distance between shoulders and hips as size proxy
+    left_shoulder = coords[0]
+    right_shoulder = coords[1]
+    left_hip = coords[6]
+    right_hip = coords[7]
+
+    width = abs(left_shoulder[0] - right_shoulder[0])
+    height = abs(((left_shoulder[1] + right_shoulder[1]) / 2) - ((left_hip[1] + right_hip[1]) / 2))
+
+    return width * height
+
+def classify_direction(coords, person_id, previous_sizes):
+    size = get_person_size(coords)
+
+    if person_id in previous_sizes:
+        prev_size = previous_sizes[person_id]
+        change = size - prev_size
+    else:
+        change = 0
+
+    previous_sizes[person_id] = size
+
+    if change > 50:
+        return "towards camera"
+    elif change < -50:
+        return "away from camera"
+    else:
+        return "no depth movement"
+
+def get_person_center(coords):
+    x = (coords[6][0] + coords[7][0]) / 2
+    y = (coords[6][1] + coords[7][1]) / 2
+    return x, y
+
+def classify_sitting_walking(coords, person_id, previous_centers):
+    hip_y = (coords[6][1] + coords[7][1]) / 2
+    knee_y = (coords[8][1] + coords[9][1]) / 2
+    ankle_y = (coords[10][1] + coords[11][1]) / 2
+
+    leg_length = ankle_y - hip_y
+    hip_to_knee = knee_y - hip_y
+
+    if leg_length <= 0:
+        return "unknown"
+
+    sitting_ratio = hip_to_knee / leg_length
+
+    center = get_person_center(coords)
+
+    if person_id in previous_centers:
+        old_x, old_y = previous_centers[person_id]
+        movement = ((center[0] - old_x)**2 + (center[1] - old_y)**2)**0.5
+    else:
+        movement = 0
+
+    previous_centers[person_id] = center
+
+    if sitting_ratio > 0.55:
+        return "sitting"
+    elif movement > 15:
+        return "walking"
+    else:
+        return "standing"
+        
 def get_pose_estimation_prediction(cfg, model, image, vis_thre, transforms):
     # size at scale 1.0
     base_size, center, scale = get_multi_scale_size(
@@ -104,7 +193,7 @@ def get_pose_estimation_prediction(cfg, model, image, vis_thre, transforms):
             )
 
             image_resized = transforms(image_resized)
-            image_resized = image_resized.unsqueeze(0).cuda()
+            image_resized = image_resized.unsqueeze(0).to(CTX)
 
             heatmap, posemap = get_multi_stage_outputs(
                 cfg, model, image_resized, cfg.TEST.FLIP_TEST
@@ -112,8 +201,8 @@ def get_pose_estimation_prediction(cfg, model, image, vis_thre, transforms):
             heatmap_sum, poses = aggregate_results(
                 cfg, heatmap_sum, poses, heatmap, posemap, scale
             )
-        
-        heatmap_avg = heatmap_sum/len(cfg.TEST.SCALE_FACTOR)
+
+        heatmap_avg = heatmap_sum / len(cfg.TEST.SCALE_FACTOR)
         poses, scores = pose_nms(cfg, heatmap_avg, poses)
 
         if len(scores) == 0:
@@ -135,7 +224,6 @@ def get_pose_estimation_prediction(cfg, model, image, vis_thre, transforms):
             return []
 
     return final_results
-
 
 def prepare_output_dirs(prefix='/output/'):
     pose_dir = os.path.join(prefix, "pose")
@@ -193,10 +281,11 @@ def main():
     if cfg.TEST.MODEL_FILE:
         print('=> loading model from {}'.format(cfg.TEST.MODEL_FILE))
         pose_model.load_state_dict(torch.load(
-            cfg.TEST.MODEL_FILE), strict=False)
+            cfg.TEST.MODEL_FILE, map_location='cpu'), strict=False)
     else:
         raise ValueError('expected model defined in config at TEST.MODEL_FILE')
 
+    CTX = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     pose_model.to(CTX)
     pose_model.eval()
 
@@ -235,6 +324,10 @@ def main():
         pose_preds = get_pose_estimation_prediction(
             cfg, pose_model, image_pose, args.visthre, transforms=pose_transform)
         then = time.time()
+
+        num_people = len(pose_preds)
+        print("People detected in frame:", num_people)
+
         if len(pose_preds) == 0:
             count += 1
             continue
@@ -242,12 +335,32 @@ def main():
         print("Find person pose in: {} sec".format(then - now))
 
         new_csv_row = []
-        for coords in pose_preds:
-            # Draw each point on image
+
+        for person_id, coords in enumerate(pose_preds):
+
+            # draw skeleton
+            for i, j in skeleton:
+                x1, y1 = int(coords[i][0]), int(coords[i][1])
+                x2, y2 = int(coords[j][0]), int(coords[j][1])
+                cv2.line(image_debug, (x1, y1), (x2, y2), (0, 255, 0), 6)
+
+            # draw keypoints
             for coord in coords:
                 x_coord, y_coord = int(coord[0]), int(coord[1])
-                cv2.circle(image_debug, (x_coord, y_coord), 4, (255, 0, 0), 2)
+                cv2.circle(image_debug, (x_coord, y_coord), 8, (0,255,255), -1)
                 new_csv_row.extend([x_coord, y_coord])
+
+                pose_label = classify_sitting_walking(coords, person_id, previous_centers)
+                direction_label = classify_direction(coords, person_id, previous_sizes)
+
+                x_text = int(coords[12][0])
+                y_text = int(coords[12][1]) - 20
+
+                cv2.putText(image_debug, pose_label, (x_text, y_text - 20),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 0, 255), 2, cv2.LINE_AA)
+
+                cv2.putText(image_debug, direction_label, (x_text, y_text - 40),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2, cv2.LINE_AA)
 
         total_then = time.time()
         text = "{:03.2f} sec".format(total_then - total_now)
