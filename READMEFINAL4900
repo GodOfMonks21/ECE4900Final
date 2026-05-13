@@ -1,2 +1,8 @@
 If you want to see the code it will be under tools and then click on infernece_demo.py.
-This is where the past code from the previous github is from and my code.
+
+This is where the past code from the previous github is from and my code. The first 5 defintions
+are made by us and we added on top of the for condition and the code starts off with "
+        for person_id, coords in enumerate(pose_preds):"
+
+For the Untitled.ipynb that is what I did under Jupyter Notebook the trial and erros to see 
+what was good and what went wrong
